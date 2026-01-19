@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D Game Client - Synced</title>
+    <style>
+        body { margin: 0; background-color: #000; color: white; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, 'Open Sans', 'Helvetica Neue', sans-serif; overflow: hidden; }
+        #container { width: 100vw; height: 100vh; }
+        #hud { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+        
+        /* Player HUD */
+        #healthBar { position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%); width: 300px; height: 25px; background: rgba(0,0,0,0.5); border: 2px solid #555; border-radius: 5px; }
+        #healthFill { width: 100%; height: 100%; background: #4caf50; transition: width 0.1s linear; }
+        #playerAccuracy { position: absolute; bottom: 55px; left: 50%; transform: translateX(-50%); font-size: 18px; text-shadow: 1px 1px 2px #000; color: rgba(255,255,255,0.9); }
+
+        /* Enemy HUD */
+        #enemyHealthBar { position: absolute; top: 60px; left: 50%; transform: translateX(-50%); width: 250px; height: 20px; background: rgba(0,0,0,0.5); border: 2px solid #555; border-radius: 5px; }
+        #enemyHealthFill { width: 100%; height: 100%; background: #c53939; transition: width 0.1s linear; }
+        #enemyAccuracy { position: absolute; top: 85px; left: 50%; transform: translateX(-50%); font-size: 16px; text-shadow: 1px 1px 2px #000; color: rgba(255,255,255,0.8); }
+
+        /* Killfeed styles */
+        #killFeed { position: absolute; top: 10px; right: 10px; font-size: 18px; font-weight: bold; text-shadow: 1px 1px 3px #000; color: #fff; text-align: right; opacity: 0; transition: opacity 0.5s ease-in-out; }
+        #killFeed span.player { color: #87CEEB; }
+        #killFeed span.enemy { color: #ff6347; }
+
+        /* General HUD */
+        #timer { position: absolute; top: 20px; left: 50%; transform: translateX(-50%); font-size: 32px; font-weight: bold; text-shadow: 2px 2px 4px #000; }
+        #crosshair { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 4px; height: 4px; background: rgba(255,255,255,0.8); border-radius: 50%; }
+        #connectionStatus { position: absolute; top: 10px; left: 10px; padding: 5px 10px; background: rgba(255,0,0,0.7); border-radius: 5px; }
+        #instructions { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: rgba(0,0,0,0.8); padding: 40px; border-radius: 10px; text-align: center; font-size: 24px; cursor: pointer; }
+        #versionInfo { position: absolute; bottom: 10px; left: 10px; font-size: 12px; color: rgba(255,255,255,0.6); text-shadow: 1px 1px 2px #000; }
+    </style>
+</head>
+<body>
+    <div id="container"></div>
+    <div id="hud">
+        <div id="healthBar"><div id="healthFill"></div></div>
+        <div id="playerAccuracy">ACC: --%</div>
+
+        <div id="enemyHealthBar"><div id="enemyHealthFill"></div></div>
+        <div id="enemyAccuracy">ENEMY ACC: --%</div>
+
+        <div id="timer">60</div>
+        <div id="crosshair"></div>
+        <div id="connectionStatus">Connecting...</div>
+        <div id="killFeed"></div>
+        <div id="versionInfo">v2.1 - Synced with latest cl.py</div>
+    </div>
+    <div id="instructions">
+        <h1>Click to Play</h1>
+        <p>W, A, S, D to Move<br>Mouse to Aim<br><small>Compatible with latest AI model</small></p>
+    </div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.164.1/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.164.1/examples/jsm/"
+            }
+        }
+    </script>
+    <script type="module">
+        import * as THREE from 'three';
+        import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+
+        // --- CONFIG (Updated to match server.py & cl.py) ---
+        const SERVER_WIDTH = 800;
+        const SERVER_HEIGHT = 450;  // Updated from 500 to 450
+        const PLAYER_RADIUS = 40;
+        const PLAYER_HEIGHT = 80;
+        const PLAYER_EYE_HEIGHT = 65;
+        const WALL_THICKNESS = 10;
+        const WALL_HEIGHT = 150;
+        const PLAYER_MAX_HP = 200; // Added to correctly display health bar percentage
+        
+        // --- SCENE SETUP ---
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x1a1a2a);
+        scene.fog = new THREE.Fog(0x1a1a2a, 200, 1200);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 2000);
+        camera.position.y = PLAYER_EYE_HEIGHT;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        document.getElementById('container').appendChild(renderer.domElement);
+
+        // --- LIGHTING ---
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.4);
+        scene.add(ambientLight);
+        
+        const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8);
+        directionalLight.position.set(100, 200, 100);
+        directionalLight.castShadow = true;
+        directionalLight.shadow.mapSize.width = 2048;
+        directionalLight.shadow.mapSize.height = 2048;
+        scene.add(directionalLight);
+
+        // --- MAP GEOMETRY (Updated for new dimensions) ---
+        const floorGeo = new THREE.PlaneGeometry(SERVER_WIDTH, SERVER_HEIGHT);
+        const floorMat = new THREE.MeshLambertMaterial({ color: 0x333343 });
+        const floor = new THREE.Mesh(floorGeo, floorMat);
+        floor.rotation.x = -Math.PI / 2;
+        floor.receiveShadow = true;
+        scene.add(floor);
+
+        const wallMat = new THREE.MeshLambertMaterial({ color: 0x222232 });
+        function createWall(w, h, x, z, rotY = 0) {
+            const wallGeo = new THREE.BoxGeometry(w, WALL_HEIGHT, h);
+            const wall = new THREE.Mesh(wallGeo, wallMat);
+            wall.position.set(x, WALL_HEIGHT / 2, z);
+            wall.rotation.y = rotY;
+            wall.castShadow = true;
+            wall.receiveShadow = true;
+            scene.add(wall);
+        }
+        createWall(SERVER_WIDTH, WALL_THICKNESS, 0, -SERVER_HEIGHT / 2); // Top
+        createWall(SERVER_WIDTH, WALL_THICKNESS, 0, SERVER_HEIGHT / 2); // Bottom
+        createWall(SERVER_HEIGHT, WALL_THICKNESS, -SERVER_WIDTH / 2, 0, Math.PI / 2); // Left
+        createWall(SERVER_HEIGHT, WALL_THICKNESS, SERVER_WIDTH / 2, 0, Math.PI / 2); // Right
+
+        // --- PLAYER & ENEMY OBJECTS ---
+        const playerCapsuleGeo = new THREE.CapsuleGeometry(PLAYER_RADIUS * 0.6, PLAYER_HEIGHT * 0.6, 4, 16);
+        const enemyMat = new THREE.MeshLambertMaterial({ color: 0xff4646 });
+        const enemy = new THREE.Mesh(playerCapsuleGeo, enemyMat);
+        enemy.position.y = PLAYER_HEIGHT * 0.6 / 2;
+        enemy.castShadow = true;
+        scene.add(enemy);
+
+        // --- Beams ---
+        const beamLength = 1500;
+        const beamGeo = new THREE.CylinderGeometry(1.5, 1.5, beamLength, 8);
+        const playerBeamMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.6 });
+        const enemyBeamMat = new THREE.MeshBasicMaterial({ color: 0xff4646, transparent: true, opacity: 0.6 });
+        const playerBeam = new THREE.Mesh(beamGeo, playerBeamMat);
+        const enemyBeam = new THREE.Mesh(beamGeo, enemyBeamMat);
+        
+        playerBeam.position.set(0, 0, -beamLength / 2);
+        playerBeam.rotation.x = Math.PI / 2;
+        camera.add(playerBeam);
+        scene.add(camera);
+        scene.add(enemyBeam);
+
+        // --- CONTROLS ---
+        const controls = new PointerLockControls(camera, document.body);
+        const instructions = document.getElementById('instructions');
+        let clientYaw = 0;
+
+        instructions.addEventListener('click', () => controls.lock());
+        controls.addEventListener('lock', () => instructions.style.display = 'none');
+        controls.addEventListener('unlock', () => instructions.style.display = 'block');
+        document.addEventListener('mousemove', (event) => {
+            if (controls.isLocked) clientYaw -= event.movementX * 0.002;
+        });
+        const keys = { w: false, a: false, s: false, d: false };
+        document.addEventListener('keydown', (e) => { if(e.key.toLowerCase() in keys) keys[e.key.toLowerCase()] = true; });
+        document.addEventListener('keyup', (e) => { if(e.key.toLowerCase() in keys) keys[e.key.toLowerCase()] = false; });
+
+        // --- WEBSOCKET & INTERPOLATION ---
+        const connectionStatusEl = document.getElementById('connectionStatus');
+        let socket;
+        let serverStateBuffer = [];
+        const RENDER_DELAY = 100;
+
+        function connect() {
+            socket = new WebSocket('ws://localhost:8765');
+            socket.onopen = () => {
+                connectionStatusEl.textContent = 'Connected';
+                connectionStatusEl.style.background = 'rgba(0,255,0,0.7)';
+            };
+            socket.onmessage = (event) => {
+                const state = JSON.parse(event.data);
+                state.clientReceiveTime = performance.now();
+                serverStateBuffer.push(state);
+                if (serverStateBuffer.length > 10) serverStateBuffer.shift();
+            };
+            socket.onclose = () => {
+                connectionStatusEl.textContent = 'Disconnected';
+                connectionStatusEl.style.background = 'rgba(255,0,0,0.7)';
+                serverStateBuffer = [];
+                setTimeout(connect, 2000);
+            };
+            socket.onerror = (err) => { console.error('WebSocket Error:', err); socket.close(); };
+        }
+        connect();
+
+        function sendInput() {
+            if (socket && socket.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify({ type: 'input', keys: keys, yaw: clientYaw }));
+            }
+        }
+
+        // --- HUD ELEMENTS ---
+        const healthFillEl = document.getElementById('healthFill');
+        const timerEl = document.getElementById('timer');
+        const playerAccuracyEl = document.getElementById('playerAccuracy');
+        const enemyHealthBarEl = document.getElementById('enemyHealthBar');
+        const enemyHealthFillEl = document.getElementById('enemyHealthFill');
+        const enemyAccuracyEl = document.getElementById('enemyAccuracy');
+        const killFeedEl = document.getElementById('killFeed');
+        let wasP1Alive = true, wasP2Alive = true, killFeedTimeout = null;
+        
+        // --- GAME LOOP ---
+        function animate() {
+            requestAnimationFrame(animate);
+
+            if (!controls.isLocked) { renderer.render(scene, camera); return; }
+
+            sendInput();
+            const renderTime = performance.now() - RENDER_DELAY;
+            while (serverStateBuffer.length >= 2 && serverStateBuffer[1].clientReceiveTime <= renderTime) {
+                serverStateBuffer.shift();
+            }
+
+            if (serverStateBuffer.length >= 2) {
+                const s1 = serverStateBuffer[0], s2 = serverStateBuffer[1];
+                const timeDiff = s2.clientReceiveTime - s1.clientReceiveTime;
+                const alpha = timeDiff > 0 ? Math.min(1.0, (renderTime - s1.clientReceiveTime) / timeDiff) : 1.0;
+
+                camera.position.x = THREE.MathUtils.lerp(s1.p1.x, s2.p1.x, alpha) - SERVER_WIDTH / 2;
+                camera.position.z = THREE.MathUtils.lerp(s1.p1.y, s2.p1.y, alpha) - SERVER_HEIGHT / 2;
+                
+                enemy.position.x = THREE.MathUtils.lerp(s1.p2.x, s2.p2.x, alpha) - SERVER_WIDTH / 2;
+                enemy.position.z = THREE.MathUtils.lerp(s1.p2.y, s2.p2.y, alpha) - SERVER_HEIGHT / 2;
+                
+                let angle1 = s1.p2.angle, angle2 = s2.p2.angle;
+                let angleDiff = angle2 - angle1;
+                if (angleDiff > Math.PI) angle2 -= 2 * Math.PI; else if (angleDiff < -Math.PI) angle2 += 2 * Math.PI;
+                const interpAngle = THREE.MathUtils.lerp(angle1, angle2, alpha);
+                enemy.rotation.y = interpAngle + Math.PI / 2;
+
+                enemy.visible = s2.p2.isAlive;
+                enemyBeam.visible = s2.p2.isAlive;
+                
+                if(enemy.visible) {
+                    const direction = new THREE.Vector3(Math.cos(interpAngle), 0, Math.sin(interpAngle));
+                    const beamStartPos = new THREE.Vector3(enemy.position.x, PLAYER_EYE_HEIGHT, enemy.position.z);
+                    enemyBeam.position.copy(beamStartPos).addScaledVector(direction, beamLength / 2);
+                    enemyBeam.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction);
+                }
+
+                // --- HUD & GAME STATE LOGIC ---
+                // Updated health bar logic to account for 200 max HP
+                healthFillEl.style.width = `${Math.max(0, s2.p1.hp) / PLAYER_MAX_HP * 100}%`;
+                enemyHealthFillEl.style.width = `${Math.max(0, s2.p2.hp) / PLAYER_MAX_HP * 100}%`;
+                timerEl.textContent = Math.ceil(Math.max(0, s2.timer));
+
+                const isNewGame = s2.timer >= 59.9;
+                if (isNewGame) {
+                    playerAccuracyEl.textContent = `ACC: --%`;
+                    enemyAccuracyEl.textContent = `ENEMY ACC: --%`;
+                    wasP1Alive = true; wasP2Alive = true;
+                } else {
+                    if (typeof s2.p1.accuracy === 'number' && s2.p1.accuracy > 0) playerAccuracyEl.textContent = `ACC: ${(s2.p1.accuracy * 100).toFixed(1)}%`;
+                    if (typeof s2.p2.accuracy === 'number' && s2.p2.accuracy > 0) enemyAccuracyEl.textContent = `ENEMY ACC: ${(s2.p2.accuracy * 100).toFixed(1)}%`;
+                }
+
+                const p1IsAlive = s2.p1.hp > 0, p2IsAlive = s2.p2.isAlive;
+                if (!isNewGame) {
+                    const p1Died = wasP1Alive && !p1IsAlive, p2Died = wasP2Alive && !p2IsAlive;
+                    let killMessage = '';
+                    if (p1Died && !p2Died) killMessage = `<span class="enemy">AI</span> killed <span class="player">Player</span>`;
+                    else if (p2Died && !p1Died) killMessage = `<span class="player">Player</span> killed <span class="enemy">AI</span>`;
+                    else if (p1Died && p2Died) killMessage = `<span style="color: #ffff00;">Mutual Kill</span>`;
+                    if (killMessage) {
+                        if (killFeedTimeout) clearTimeout(killFeedTimeout);
+                        killFeedEl.innerHTML = killMessage;
+                        killFeedEl.style.opacity = 1;
+                        killFeedTimeout = setTimeout(() => { killFeedEl.style.opacity = 0; }, 1000);
+                    }
+                }
+                wasP1Alive = p1IsAlive; wasP2Alive = p2IsAlive;
+
+                enemyHealthBarEl.style.display = s2.p2.isAlive ? 'block' : 'none';
+                enemyAccuracyEl.style.display = s2.p2.isAlive ? 'block' : 'none';
+            }
+            
+            renderer.render(scene, camera);
+        }
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }, false);
+        
+        console.log('3D Client v2.1 - Synced with latest cl.py');
+        console.log(`Server dimensions: ${SERVER_WIDTH}x${SERVER_HEIGHT}`);
+        animate();
+    </script>
+</body>
+</html>
