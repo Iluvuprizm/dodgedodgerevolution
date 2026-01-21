@@ -1,0 +1,1003 @@
+import math
+import random
+import time
+import numpy as np
+import os
+import glob
+import copy
+from collections import deque
+
+import torch
+import torch.nn as nn
+from torch.distributions import Categorical
+from torch.utils.tensorboard import SummaryWriter
+
+# --- Hardware Optimization ---
+# optimized for RTX 40 series
+torch.set_float32_matmul_precision('high') 
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {DEVICE}")
+
+# --- Constants ---
+# Game Constants
+SCREEN_WIDTH = 800
+SCREEN_HEIGHT = 450
+PHYSICS_FPS = 60
+PHYSICS_DT = 1.0 / PHYSICS_FPS
+PLAYER_RADIUS = 40.0
+PLAYER_ACCELERATION = 5000.0
+PLAYER_FRICTION = 8.0
+PLAYER_MAX_SPEED = 400.0
+PLAYER_START_HP = 100.0
+PLAYER_HP = 200.0
+WALL_THICKNESS = 10.0
+FIRE_RATE = 60
+BULLET_DAMAGE = 1.0
+HEAL_ON_HIT = 1.0
+GAME_DURATION = 60.0
+
+# Reaction time buffer
+REACTION_TIME_MS = 120
+DELAY_FRAMES = int(REACTION_TIME_MS / 1000 * PHYSICS_FPS)
+
+# PPO & Vectorization Constants
+# OPTIMIZATION: Increased NUM_ENVS significantly for GPU saturation
+NUM_ENVS = 2048 
+OPPONENT_SLOTS = 4
+ENVS_PER_SLOT = NUM_ENVS // OPPONENT_SLOTS
+
+HISTORY_FRAMES = 60
+HISTORY_INTERVAL = 5
+AIM_DECISION_INTERVAL = 6
+MOVE_DECISION_INTERVAL = 2
+
+# Aiming Constants
+AIM_ACTIONS = 250
+AIM_POWER = 3
+
+# Movement Tax Constant
+# Penalty = (VectorChange ** 2) * MOVE_TAX_COEFF
+# Reversal (dist 2) -> 4 * 0.2 = 0.8 penalty
+# Diagonal add (dist 1) -> 1 * 0.2 = 0.2 penalty
+MOVE_TAX_COEFF = 0.2 
+
+# Hyperparameters
+HIDDEN_SIZE = 2048
+LEARNING_RATE = 3e-3
+# OPTIMIZATION: Adjusted N_STEPS to keep batch size reasonable with high NUM_ENVS
+# Total buffer size = 2048 * 256 = 524,288 samples (similar to original 128 * 4096)
+N_STEPS = 1024
+BATCH_SIZE = 16384 # Increased batch size for 4070 Super throughput
+GAMMA = 0.99
+GAE_LAMBDA = 0.95
+PPO_EPOCHS = 10 # Reduced slightly as we have huge batches now
+CLIP_EPSILON = 0.2
+ENTROPY_COEF = 0.05
+VALUE_COEF = 0.5
+MAX_GRAD_NORM = 0.5
+
+# League Constants
+LEAGUE_DIR = "league_models"
+LEAGUE_SAVE_INTERVAL = 25
+LEAGUE_MIN_SIZE = 1
+
+# --- Utility Functions (Tensorized) ---
+def normalize_angle_tensor(angle):
+    """Normalize angle to be within [-pi, pi] for tensors."""
+    return (angle + math.pi) % (2 * math.pi) - math.pi
+
+def aim_action_to_rotation_speed_tensor(action_idx):
+    """Tensor version of the power curve rotation speed logic."""
+    center = (AIM_ACTIONS - 1) / 2.0
+    normalized = (action_idx.float() - center) / center
+    sign = torch.sign(normalized)
+    # Avoid NaN in gradient for 0
+    abs_norm = torch.abs(normalized)
+    scaled = sign * (abs_norm ** AIM_POWER)
+    max_rotation_per_second = 4 * math.pi
+    return scaled * max_rotation_per_second
+
+def action_to_move_vector(actions_move):
+    """
+    Converts discrete move actions to local vector components.
+    Input: (N, 2)
+    Channel 0 (Fwd/Back): 0->1, 1->0, 2->-1
+    Channel 1 (Left/Right): 0->1, 1->0, 2->-1
+    """
+    return (1 - actions_move).float()
+
+# --- Vectorized Environment ---
+class VectorizedGameEnv:
+    def __init__(self, num_envs, device):
+        self.num_envs = num_envs
+        self.device = device
+        
+        # Physics State Tensors (N, 1) or (N, 2)
+        self.p1_pos = torch.zeros((num_envs, 2), device=device)
+        self.p1_vel = torch.zeros((num_envs, 2), device=device)
+        self.p1_angle = torch.zeros((num_envs, 1), device=device)
+        self.p1_hp = torch.zeros((num_envs, 1), device=device)
+        self.p1_prev_hp = torch.zeros((num_envs, 1), device=device)
+        
+        self.p2_pos = torch.zeros((num_envs, 2), device=device)
+        self.p2_vel = torch.zeros((num_envs, 2), device=device)
+        self.p2_angle = torch.zeros((num_envs, 1), device=device)
+        self.p2_hp = torch.zeros((num_envs, 1), device=device)
+        self.p2_prev_hp = torch.zeros((num_envs, 1), device=device)
+        
+        # Game State
+        self.game_timer = torch.zeros((num_envs, 1), device=device)
+        self.frame_count = 0
+        
+        # Aux State
+        self.p1_shot_counter = torch.zeros((num_envs, 1), device=device)
+        self.p2_shot_counter = torch.zeros((num_envs, 1), device=device)
+        self.p1_shots_fired = torch.zeros((num_envs, 1), device=device)
+        self.p1_shots_hit = torch.zeros((num_envs, 1), device=device)
+        self.p1_was_touching_wall = torch.zeros((num_envs, 1), dtype=torch.bool, device=device)
+        self.p1_time_touching_wall = torch.zeros((num_envs, 1), device=device)
+        self.p2_was_touching_wall = torch.zeros((num_envs, 1), dtype=torch.bool, device=device)
+        self.p2_time_touching_wall = torch.zeros((num_envs, 1), device=device)
+        
+        self.p1_prev_aim_norm = torch.zeros((num_envs, 1), device=device)
+        self.p2_prev_aim_norm = torch.zeros((num_envs, 1), device=device)
+        
+        # Movement Energy Tax State
+        self.p1_prev_move_vec = torch.zeros((num_envs, 2), device=device)
+        self.p2_prev_move_vec = torch.zeros((num_envs, 2), device=device)
+        
+        # Action buffers for decision intervals (Move)
+        self.p1_last_move = torch.ones((num_envs, 2), dtype=torch.long, device=device) # (1, 1) is neutral
+        self.p2_last_move = torch.ones((num_envs, 2), dtype=torch.long, device=device)
+
+        # Action buffers for decision intervals (Aim Velocity)
+        # Initialized to 0 so they don't spin on start
+        self.p1_rot_vel = torch.zeros((num_envs, 1), device=device)
+        self.p2_rot_vel = torch.zeros((num_envs, 1), device=device)
+
+        # Observation History Buffers: (N, HISTORY_FRAMES, 16)
+        self.base_state_dim = 16
+        self.p1_obs_history = torch.zeros((num_envs, HISTORY_FRAMES, self.base_state_dim), device=device)
+        self.p2_obs_history = torch.zeros((num_envs, HISTORY_FRAMES, self.base_state_dim), device=device)
+        
+        # Delay buffers (Circular Buffer logic on GPU)
+        self.obs_dim = HISTORY_FRAMES * self.base_state_dim
+        
+        # --- FIXED: INDEPENDENT DELAY POINTERS ---
+        # Instead of a single global pointer, each env needs its own pointer
+        self.delay_ptrs = torch.zeros((num_envs,), dtype=torch.long, device=device)
+        self.batch_indices = torch.arange(num_envs, device=device) # Pre-allocated for indexing
+        
+        # Stores [Delay+1] frames of observation for each env
+        self.p1_delay_buffer = torch.zeros((num_envs, DELAY_FRAMES + 1, self.obs_dim), device=device)
+        self.p2_delay_buffer = torch.zeros((num_envs, DELAY_FRAMES + 1, self.obs_dim), device=device)
+        
+        self.reset()
+
+    def reset(self, env_ids=None):
+        if env_ids is None:
+            env_ids = torch.arange(self.num_envs, device=self.device)
+        
+        n_reset = len(env_ids)
+        
+        center_x = SCREEN_WIDTH / 2
+        center_y = SCREEN_HEIGHT / 2
+        spawn_w = SCREEN_WIDTH / 2
+        spawn_h = SCREEN_HEIGHT / 1.5
+        
+        # Random Spawn Logic
+        r_x1 = (torch.rand((n_reset, 1), device=self.device) - 0.5) * spawn_w + center_x
+        r_y1 = (torch.rand((n_reset, 1), device=self.device) - 0.5) * spawn_h + center_y
+        r_x2 = (torch.rand((n_reset, 1), device=self.device) - 0.5) * spawn_w + center_x
+        r_y2 = (torch.rand((n_reset, 1), device=self.device) - 0.5) * spawn_h + center_y
+        
+        # Enforce minimum distance
+        dist = torch.sqrt((r_x1 - r_x2)**2 + (r_y1 - r_y2)**2)
+        too_close = dist < (PLAYER_RADIUS * 4)
+        r_x2[too_close] = torch.remainder(r_x2[too_close] + PLAYER_RADIUS * 5, SCREEN_WIDTH)
+
+        angle1 = torch.atan2(r_y2 - r_y1, r_x2 - r_x1)
+        angle2 = torch.atan2(r_y1 - r_y2, r_x1 - r_x2)
+        
+        self.p1_pos[env_ids] = torch.cat([r_x1, r_y1], dim=1)
+        self.p2_pos[env_ids] = torch.cat([r_x2, r_y2], dim=1)
+        self.p1_angle[env_ids] = angle1
+        self.p2_angle[env_ids] = angle2
+        
+        self.p1_vel[env_ids] = 0
+        self.p2_vel[env_ids] = 0
+        self.p1_hp[env_ids] = PLAYER_START_HP
+        self.p2_hp[env_ids] = PLAYER_START_HP
+        self.p1_prev_hp[env_ids] = PLAYER_START_HP
+        self.p2_prev_hp[env_ids] = PLAYER_START_HP
+        
+        self.game_timer[env_ids] = GAME_DURATION
+        self.p1_shot_counter[env_ids] = 0
+        self.p2_shot_counter[env_ids] = 0
+        self.p1_shots_fired[env_ids] = 0
+        self.p1_shots_hit[env_ids] = 0
+        
+        self.p1_was_touching_wall[env_ids] = False
+        self.p1_time_touching_wall[env_ids] = 0
+        self.p2_was_touching_wall[env_ids] = False
+        self.p2_time_touching_wall[env_ids] = 0
+        
+        self.p1_prev_aim_norm[env_ids] = 0
+        self.p2_prev_aim_norm[env_ids] = 0
+        
+        self.p1_prev_move_vec[env_ids] = 0
+        self.p2_prev_move_vec[env_ids] = 0
+        
+        # Reset held inputs
+        self.p1_last_move[env_ids] = 1
+        self.p2_last_move[env_ids] = 1
+        self.p1_rot_vel[env_ids] = 0
+        self.p2_rot_vel[env_ids] = 0
+
+        # Reset Histories
+        initial_obs_p1 = self._get_current_obs(env_ids, is_p1=True)
+        initial_obs_p2 = self._get_current_obs(env_ids, is_p1=False)
+        
+        # Broadcast initial obs to full history
+        self.p1_obs_history[env_ids] = initial_obs_p1.unsqueeze(1).repeat(1, HISTORY_FRAMES, 1)
+        self.p2_obs_history[env_ids] = initial_obs_p2.unsqueeze(1).repeat(1, HISTORY_FRAMES, 1)
+        
+        # --- Reset Delay Buffers ---
+        # When an env resets, the agent should see the *current* initial state 
+        # for the next DELAY_FRAMES steps (simulating no history/respawn).
+        # We broadcast the flattened initial history to ALL slots in the delay buffer for these envs.
+        init_flat_p1 = self.p1_obs_history[env_ids].view(n_reset, -1)
+        init_flat_p2 = self.p2_obs_history[env_ids].view(n_reset, -1)
+        
+        self.p1_delay_buffer[env_ids] = init_flat_p1.unsqueeze(1).repeat(1, DELAY_FRAMES + 1, 1)
+        self.p2_delay_buffer[env_ids] = init_flat_p2.unsqueeze(1).repeat(1, DELAY_FRAMES + 1, 1)
+        
+        # FIXED: Reset delay pointers for these environments to ensure consistency
+        self.delay_ptrs[env_ids] = 0
+
+    def _get_current_obs(self, env_ids, is_p1):
+        if is_p1:
+            me_pos, me_vel, me_angle, me_hp = self.p1_pos[env_ids], self.p1_vel[env_ids], self.p1_angle[env_ids], self.p1_hp[env_ids]
+            opp_pos, opp_vel, opp_angle, opp_hp = self.p2_pos[env_ids], self.p2_vel[env_ids], self.p2_angle[env_ids], self.p2_hp[env_ids]
+        else:
+            me_pos, me_vel, me_angle, me_hp = self.p2_pos[env_ids], self.p2_vel[env_ids], self.p2_angle[env_ids], self.p2_hp[env_ids]
+            opp_pos, opp_vel, opp_angle, opp_hp = self.p1_pos[env_ids], self.p1_vel[env_ids], self.p1_angle[env_ids], self.p1_hp[env_ids]
+
+        # Normalize
+        px = (me_pos[:, 0:1] / SCREEN_WIDTH) * 2 - 1
+        py = (me_pos[:, 1:2] / SCREEN_HEIGHT) * 2 - 1
+        ox = (opp_pos[:, 0:1] / SCREEN_WIDTH) * 2 - 1
+        oy = (opp_pos[:, 1:2] / SCREEN_HEIGHT) * 2 - 1
+        
+        pvx = me_vel[:, 0:1] / PLAYER_MAX_SPEED
+        pvy = me_vel[:, 1:2] / PLAYER_MAX_SPEED
+        ovx = opp_vel[:, 0:1] / PLAYER_MAX_SPEED
+        ovy = opp_vel[:, 1:2] / PLAYER_MAX_SPEED
+        
+        plook_x = torch.cos(me_angle)
+        plook_y = torch.sin(me_angle)
+        olook_x = torch.cos(opp_angle)
+        olook_y = torch.sin(opp_angle)
+        
+        angle_to_enemy = torch.atan2(opp_pos[:, 1:2] - me_pos[:, 1:2], opp_pos[:, 0:1] - me_pos[:, 0:1])
+        view_angle_to_enemy = normalize_angle_tensor(angle_to_enemy - me_angle) / math.pi
+        
+        angle_to_player = torch.atan2(me_pos[:, 1:2] - opp_pos[:, 1:2], me_pos[:, 0:1] - opp_pos[:, 0:1])
+        enemy_view_angle_to_player = normalize_angle_tensor(angle_to_player - opp_angle) / math.pi
+        
+        obs = torch.cat([
+            px, py, ox, oy,
+            pvx, pvy, ovx, ovy,
+            plook_x, plook_y, olook_x, olook_y,
+            view_angle_to_enemy, enemy_view_angle_to_player,
+            me_hp / PLAYER_HP, opp_hp / PLAYER_HP
+        ], dim=1)
+        
+        return obs
+
+    def _update_physics_batch(self, pos, vel, angle, move_action, other_pos, dt, was_touching_wall, time_touching_wall):
+        # move_action: (N, 2) -> [fwd/back, left/right]
+        # 0: fwd/left, 1: none, 2: back/right
+        
+        accel = torch.zeros_like(vel)
+        
+        # Precompute direction vectors
+        cos_a = torch.cos(angle)
+        sin_a = torch.sin(angle)
+        
+        # Forward/Back
+        # Masking for efficiency
+        fwd_mask = (move_action[:, 0] == 0)
+        back_mask = (move_action[:, 0] == 2)
+        
+        accel[fwd_mask, 0] += cos_a[fwd_mask, 0]
+        accel[fwd_mask, 1] += sin_a[fwd_mask, 0]
+        accel[back_mask, 0] -= cos_a[back_mask, 0]
+        accel[back_mask, 1] -= sin_a[back_mask, 0]
+        
+        # Left/Right (Strafe) - Angle - pi/2
+        cos_s = torch.cos(angle - math.pi/2)
+        sin_s = torch.sin(angle - math.pi/2)
+        
+        left_mask = (move_action[:, 1] == 0)
+        right_mask = (move_action[:, 1] == 2)
+        
+        accel[left_mask, 0] += cos_s[left_mask, 0]
+        accel[left_mask, 1] += sin_s[left_mask, 0]
+        accel[right_mask, 0] -= cos_s[right_mask, 0]
+        accel[right_mask, 1] -= sin_s[right_mask, 0]
+        
+        # Normalize Accel
+        accel_len = torch.norm(accel, dim=1, keepdim=True)
+        # Avoid div by zero
+        accel = torch.where(accel_len > 0, accel / accel_len, accel)
+        
+        # Apply Physics
+        vel += accel * PLAYER_ACCELERATION * dt
+        vel -= vel * PLAYER_FRICTION * dt
+        
+        # Clamp Speed
+        speed = torch.norm(vel, dim=1, keepdim=True)
+        vel = torch.where(speed > PLAYER_MAX_SPEED, (vel / speed) * PLAYER_MAX_SPEED, vel)
+        
+        pos += vel * dt
+        
+        # Player Collision (Elastic-ish push)
+        diff = pos - other_pos
+        dist_sq = torch.sum(diff**2, dim=1, keepdim=True)
+        min_dist = 2 * PLAYER_RADIUS
+        
+        collision_mask = (dist_sq > 0) & (dist_sq < min_dist**2)
+        if collision_mask.any():
+            dist = torch.sqrt(dist_sq)
+            overlap = (min_dist - dist) / 2.0
+            # Push away
+            correction = (diff / dist) * overlap
+            pos = torch.where(collision_mask, pos + correction, pos)
+
+        # Wall Collision
+        pos_x = pos[:, 0:1]
+        pos_y = pos[:, 1:2]
+        
+        pos_x = torch.clamp(pos_x, WALL_THICKNESS + PLAYER_RADIUS, SCREEN_WIDTH - WALL_THICKNESS - PLAYER_RADIUS)
+        pos_y = torch.clamp(pos_y, WALL_THICKNESS + PLAYER_RADIUS, SCREEN_HEIGHT - WALL_THICKNESS - PLAYER_RADIUS)
+        
+        # Update touching wall status
+        is_touching_x = (pos_x <= WALL_THICKNESS + PLAYER_RADIUS + 1) | (pos_x >= SCREEN_WIDTH - WALL_THICKNESS - PLAYER_RADIUS - 1)
+        is_touching_y = (pos_y <= WALL_THICKNESS + PLAYER_RADIUS + 1) | (pos_y >= SCREEN_HEIGHT - WALL_THICKNESS - PLAYER_RADIUS - 1)
+        touching_now = is_touching_x | is_touching_y
+        
+        was_touching_wall = torch.where(touching_now, torch.tensor(True, device=self.device), torch.tensor(False, device=self.device))
+        time_touching_wall = torch.where(touching_now, time_touching_wall + dt, torch.zeros_like(time_touching_wall))
+        
+        pos = torch.cat([pos_x, pos_y], dim=1)
+        
+        return pos, vel, was_touching_wall, time_touching_wall
+
+    def _check_hitscan(self, shooter_pos, shooter_angle, target_pos):
+        # Ray casting
+        dx = target_pos[:, 0] - shooter_pos[:, 0]
+        dy = target_pos[:, 1] - shooter_pos[:, 1]
+        
+        shot_dx = torch.cos(shooter_angle[:, 0])
+        shot_dy = torch.sin(shooter_angle[:, 0])
+        
+        t = dx * shot_dx + dy * shot_dy
+        
+        # Only hits in front
+        valid_t = t > 0
+        
+        closest_x = shooter_pos[:, 0] + t * shot_dx
+        closest_y = shooter_pos[:, 1] + t * shot_dy
+        
+        dist_sq = (target_pos[:, 0] - closest_x)**2 + (target_pos[:, 1] - closest_y)**2
+        hit = valid_t & (dist_sq < PLAYER_RADIUS**2)
+        return hit
+
+    def step(self, action1, action2):
+        # actions: (N, 3) -> [Aim, Move1, Move2]
+        
+        # 1. Decision Interval Logic
+        # Aim Update
+        if self.frame_count % AIM_DECISION_INTERVAL == 0:
+            rot_speed1 = aim_action_to_rotation_speed_tensor(action1[:, 0])
+            rot_speed2 = aim_action_to_rotation_speed_tensor(action2[:, 0])
+            
+            # --- MODIFIED AIM LOGIC ---
+            # Set target velocity instead of instant angle change.
+            # This velocity is held until the next decision.
+            self.p1_rot_vel = rot_speed1.unsqueeze(1)
+            self.p2_rot_vel = rot_speed2.unsqueeze(1)
+            
+        # Move Decision Update
+        if self.frame_count % MOVE_DECISION_INTERVAL == 0:
+            # --- MOVEMENT HOLDING ---
+            # Explicitly hold the movement input for the next interval
+            self.p1_last_move = action1[:, 1:3]
+            self.p2_last_move = action2[:, 1:3]
+            
+        # 2. Physics Update
+        # --- CONTINUOUS AIM PHYSICS ---
+        # Apply the held rotational velocity every frame
+        self.p1_angle = (self.p1_angle + self.p1_rot_vel * PHYSICS_DT) % (2 * math.pi)
+        self.p2_angle = (self.p2_angle + self.p2_rot_vel * PHYSICS_DT) % (2 * math.pi)
+        
+        self.p1_prev_hp[:] = self.p1_hp[:]
+        self.p2_prev_hp[:] = self.p2_hp[:]
+        
+        # Movement physics are applied every frame using the held 'p1_last_move'
+        self.p1_pos, self.p1_vel, self.p1_was_touching_wall, self.p1_time_touching_wall = \
+            self._update_physics_batch(self.p1_pos, self.p1_vel, self.p1_angle, self.p1_last_move, self.p2_pos, PHYSICS_DT, self.p1_was_touching_wall, self.p1_time_touching_wall)
+            
+        self.p2_pos, self.p2_vel, self.p2_was_touching_wall, self.p2_time_touching_wall = \
+            self._update_physics_batch(self.p2_pos, self.p2_vel, self.p2_angle, self.p2_last_move, self.p1_pos, PHYSICS_DT, self.p2_was_touching_wall, self.p2_time_touching_wall)
+
+        # 3. Shooting & Damage
+        hit1 = self._check_hitscan(self.p1_pos, self.p1_angle, self.p2_pos)
+        hit2 = self._check_hitscan(self.p2_pos, self.p2_angle, self.p1_pos)
+        
+        self.p1_shot_counter += 1
+        self.p2_shot_counter += 1
+        
+        fire_thresh = PHYSICS_FPS / FIRE_RATE
+        
+        p1_can_fire = self.p1_shot_counter >= fire_thresh
+        p2_can_fire = self.p2_shot_counter >= fire_thresh
+        
+        p1_fired_hit = p1_can_fire.squeeze() & hit1
+        p2_fired_hit = p2_can_fire.squeeze() & hit2
+        
+        # Apply Damage / Heal
+        self.p2_hp[p1_fired_hit] -= BULLET_DAMAGE
+        self.p1_hp[p1_fired_hit] = torch.min(self.p1_hp[p1_fired_hit] + HEAL_ON_HIT, torch.tensor(PLAYER_HP, device=self.device))
+        
+        self.p1_hp[p2_fired_hit] -= BULLET_DAMAGE
+        self.p2_hp[p2_fired_hit] = torch.min(self.p2_hp[p2_fired_hit] + HEAL_ON_HIT, torch.tensor(PLAYER_HP, device=self.device))
+        
+        # Stats
+        self.p1_shots_fired[p1_can_fire] += 1
+        self.p1_shots_hit[p1_fired_hit] += 1
+        self.p1_shot_counter[p1_can_fire] = 0
+        
+        self.p2_shot_counter[p2_can_fire] = 0 # Just reset counter, tracking stats for p2 not strictly needed for P1 training
+        
+        # Clamp HP
+        self.p1_hp = torch.clamp(self.p1_hp, 0, PLAYER_HP)
+        self.p2_hp = torch.clamp(self.p2_hp, 0, PLAYER_HP)
+        
+        # 4. Step Updates
+        self.game_timer -= PHYSICS_DT
+        self.frame_count += 1
+        
+        # 5. History Update
+        if self.frame_count % HISTORY_INTERVAL == 0:
+            curr_obs1 = self._get_current_obs(torch.arange(self.num_envs, device=self.device), True)
+            curr_obs2 = self._get_current_obs(torch.arange(self.num_envs, device=self.device), False)
+            
+            # Shift and append
+            self.p1_obs_history = torch.roll(self.p1_obs_history, shifts=-1, dims=1)
+            self.p1_obs_history[:, -1, :] = curr_obs1
+            
+            self.p2_obs_history = torch.roll(self.p2_obs_history, shifts=-1, dims=1)
+            self.p2_obs_history[:, -1, :] = curr_obs2
+
+        # 6. Check Done
+        p1_dead = self.p1_hp <= 0
+        p2_dead = self.p2_hp <= 0
+        timeout = self.game_timer <= 0
+        dones = p1_dead.squeeze() | p2_dead.squeeze() | timeout.squeeze()
+        
+        # 7. Calculate Rewards (Vectorized)
+        # Passing full action tensors to calculate movement change tax
+        rewards1, rewards2 = self._calculate_rewards_vectorized(action1, action2, p1_fired_hit, p2_fired_hit, dones, p1_dead, p2_dead)
+        
+        # 8. Auto Reset Dones
+        if dones.any():
+            done_indices = torch.nonzero(dones).squeeze(1)
+            self.reset(done_indices)
+            
+        # Flatten History for return: (N, HISTORY*DIM)
+        obs1_flat = self.p1_obs_history.view(self.num_envs, -1)
+        obs2_flat = self.p2_obs_history.view(self.num_envs, -1)
+        
+        # --- DELAY BUFFER LOGIC ---
+        # FIXED: Use independent pointers per environment
+        
+        # 1. Retrieve Delayed Obs (Read)
+        # We use advanced indexing to pick the specific slot for each environment
+        delayed_obs1 = self.p1_delay_buffer[self.batch_indices, self.delay_ptrs].clone()
+        delayed_obs2 = self.p2_delay_buffer[self.batch_indices, self.delay_ptrs].clone()
+        
+        # 2. Store Current Obs (Write)
+        self.p1_delay_buffer[self.batch_indices, self.delay_ptrs] = obs1_flat
+        self.p2_delay_buffer[self.batch_indices, self.delay_ptrs] = obs2_flat
+        
+        # 3. Advance Pointers Independently
+        self.delay_ptrs = (self.delay_ptrs + 1) % (DELAY_FRAMES + 1)
+        
+        return (delayed_obs1, delayed_obs2), (rewards1, rewards2), dones
+
+    def _calculate_rewards_vectorized(self, action1, action2, p1_hit_p2, p2_hit_p1, dones, p1_dead, p2_dead):
+        # Extract individual action components for readability
+        aim1_idx = action1[:, 0]
+        aim2_idx = action2[:, 0]
+        
+        # Initialize rewards (N, 2)
+        r1 = torch.zeros((self.num_envs, 2), device=self.device)
+        r2 = torch.zeros((self.num_envs, 2), device=self.device)
+        
+        # 1. Living Punishment -> MOVE
+        living_punishment = -0.01 * (self.frame_count / (GAME_DURATION * PHYSICS_FPS))
+        r1[:, 1] += living_punishment
+        r2[:, 1] += living_punishment
+        
+        # 2. HP Change
+        hp_diff_1 = self.p1_hp - self.p1_prev_hp
+        r1[:, 0] += hp_diff_1.squeeze() * 0.5
+        r1[:, 1] += hp_diff_1.squeeze() * 0.5
+        
+        hp_diff_2 = self.p2_hp - self.p2_prev_hp
+        r2[:, 0] += hp_diff_2.squeeze() * 0.5
+        r2[:, 1] += hp_diff_2.squeeze() * 0.5
+        
+        # 3. Wall Punishment -> MOVE
+        wall_punish1 = -0.5 * (1 + self.p1_time_touching_wall.squeeze())
+        r1[:, 1] += torch.where(self.p1_was_touching_wall.squeeze(), wall_punish1, torch.zeros_like(wall_punish1))
+        
+        wall_punish2 = -0.5 * (1 + self.p2_time_touching_wall.squeeze())
+        r2[:, 1] += torch.where(self.p2_was_touching_wall.squeeze(), wall_punish2, torch.zeros_like(wall_punish2))
+        
+        # 4. Enemy Collision -> MOVE
+        dist_sq = torch.sum((self.p1_pos - self.p2_pos)**2, dim=1)
+        collision = dist_sq < (2 * PLAYER_RADIUS)**2
+        r1[collision, 1] -= 0.5
+        r2[collision, 1] -= 0.5
+        
+        # Angles Calculation
+        dist = torch.sqrt(dist_sq)
+        
+        angle_p1_to_p2 = torch.atan2(self.p2_pos[:, 1] - self.p1_pos[:, 1], self.p2_pos[:, 0] - self.p1_pos[:, 0])
+        p1_view = normalize_angle_tensor(angle_p1_to_p2 - self.p1_angle.squeeze())
+        
+        angle_p2_to_p1 = torch.atan2(self.p1_pos[:, 1] - self.p2_pos[:, 1], self.p1_pos[:, 0] - self.p2_pos[:, 0])
+        p2_view = normalize_angle_tensor(angle_p2_to_p1 - self.p2_angle.squeeze())
+        
+        # 5. Bad Angle -> AIM
+        bad_angle_thresh = math.radians(120)
+        r1[torch.abs(p1_view) > bad_angle_thresh, 0] -= 30
+        r2[torch.abs(p2_view) > bad_angle_thresh, 0] -= 30
+        
+        # Aim Calculation
+        # Avoid div zero by clamping dist
+        safe_dist = torch.clamp(dist, min=PLAYER_RADIUS)
+        half_angle = torch.asin(PLAYER_RADIUS / safe_dist)
+        # If dist < Radius (overlap), half angle is 90 deg
+        half_angle = torch.where(dist < PLAYER_RADIUS, torch.tensor(math.pi/2, device=self.device), half_angle)
+        
+        miss_by_p1 = torch.clamp(torch.abs(p1_view) - half_angle, min=0)
+        miss_by_p2 = torch.clamp(torch.abs(p2_view) - half_angle, min=0)
+        
+        # Reward Direct Aim
+        r1[miss_by_p1 == 0, 0] += 1.0
+        r2[miss_by_p2 == 0, 0] += 1.0
+        
+        # DODGE FAILURE
+        r1[p2_hit_p1, 1] -= 1.0
+        r2[p1_hit_p2, 1] -= 1.0
+        
+        # 6. Enemy Missed Me -> MOVE (Cubic)
+        # If miss_by_p2 > 0
+        ratio_p2_miss = miss_by_p2 / (math.pi / 2)
+        reward_p1_dodge = 10.0 * (ratio_p2_miss ** 2)
+        r1[:, 1] += torch.where(miss_by_p2 > 0, reward_p1_dodge, torch.zeros_like(reward_p1_dodge))
+        
+        ratio_p1_miss = miss_by_p1 / (math.pi / 2)
+        reward_p2_dodge = 10.0 * (ratio_p1_miss ** 2)
+        r2[:, 1] += torch.where(miss_by_p1 > 0, reward_p2_dodge, torch.zeros_like(reward_p2_dodge))
+        
+        # 7. I Missed Enemy -> AIM (Exp)
+        punish_p1_miss = -5 * (1 - torch.exp(-miss_by_p1))
+        r1[:, 0] += torch.where(miss_by_p1 > 0, punish_p1_miss, torch.zeros_like(punish_p1_miss))
+        
+        punish_p2_miss = -5 * (1 - torch.exp(-miss_by_p2))
+        r2[:, 0] += torch.where(miss_by_p2 > 0, punish_p2_miss, torch.zeros_like(punish_p2_miss))
+        
+        # 8. Aim Energy Tax
+        center = (AIM_ACTIONS - 1) / 2.0
+        curr_norm_p1 = (aim1_idx.float() - center) / center
+        delta_p1 = torch.abs(curr_norm_p1 - self.p1_prev_aim_norm.squeeze())
+        ratio_p1 = delta_p1 / 2.0
+        penalty_p1 = torch.sqrt(ratio_p1 + 1e-6) * 2
+        r1[:, 0] -= penalty_p1
+        self.p1_prev_aim_norm[:, 0] = curr_norm_p1
+        
+        curr_norm_p2 = (aim2_idx.float() - center) / center
+        delta_p2 = torch.abs(curr_norm_p2 - self.p2_prev_aim_norm.squeeze())
+        ratio_p2 = delta_p2 / 2.0
+        penalty_p2 = torch.sqrt(ratio_p2 + 1e-6) * 2
+        r2[:, 0] -= penalty_p2
+        self.p2_prev_aim_norm[:, 0] = curr_norm_p2
+        
+        # 9. Movement Energy Tax
+        # Punish large changes in movement vector (e.g., AD spam) heavily
+        # P1
+        curr_move_vec_p1 = action_to_move_vector(action1[:, 1:3])
+        # Calculate squared distance between vectors
+        move_delta_sq_p1 = torch.sum((curr_move_vec_p1 - self.p1_prev_move_vec) ** 2, dim=1)
+        # Apply quadratic penalty
+        r1[:, 1] -= move_delta_sq_p1 * MOVE_TAX_COEFF
+        # Update prev state
+        self.p1_prev_move_vec[:] = curr_move_vec_p1
+        
+        # P2
+        curr_move_vec_p2 = action_to_move_vector(action2[:, 1:3])
+        move_delta_sq_p2 = torch.sum((curr_move_vec_p2 - self.p2_prev_move_vec) ** 2, dim=1)
+        r2[:, 1] -= move_delta_sq_p2 * MOVE_TAX_COEFF
+        self.p2_prev_move_vec[:] = curr_move_vec_p2
+        
+        # Terminal Rewards
+        # If done
+        win_loss_r1 = torch.zeros(self.num_envs, device=self.device)
+        win_loss_r2 = torch.zeros(self.num_envs, device=self.device)
+        
+        # p1 won
+        p1_won = p2_dead.squeeze() & (~p1_dead.squeeze())
+        win_loss_r1[p1_won] = 50.0
+        win_loss_r2[p1_won] = -50.0
+        
+        # p2 won
+        p2_won = p1_dead.squeeze() & (~p2_dead.squeeze())
+        win_loss_r1[p2_won] = -50.0
+        win_loss_r2[p2_won] = 50.0
+        
+        # draw (both dead or timeout)
+        draw = dones & (~p1_won) & (~p2_won)
+        win_loss_r1[draw] = -25.0
+        win_loss_r2[draw] = -25.0
+        
+        r1[dones, 0] += win_loss_r1[dones] * 0.5
+        r1[dones, 1] += win_loss_r1[dones] * 0.5
+        r2[dones, 0] += win_loss_r2[dones] * 0.5
+        r2[dones, 1] += win_loss_r2[dones] * 0.5
+        
+        return r1, r2
+
+# --- PPO Implementation ---
+
+class RolloutBuffer:
+    def __init__(self, n_steps, state_dim, num_envs, device):
+        self.n_steps = n_steps
+        self.num_envs = num_envs
+        self.device = device
+        self.states = torch.zeros((n_steps, num_envs, state_dim), dtype=torch.float32, device=device)
+        self.actions = torch.zeros((n_steps, num_envs, 3), dtype=torch.int64, device=device)
+        self.log_probs = torch.zeros((n_steps, num_envs, 2), dtype=torch.float32, device=device)
+        self.rewards = torch.zeros((n_steps, num_envs, 2), dtype=torch.float32, device=device)
+        self.values = torch.zeros((n_steps, num_envs, 2), dtype=torch.float32, device=device)
+        self.dones = torch.zeros((n_steps, num_envs), dtype=torch.float32, device=device)
+        self.advantages = torch.zeros((n_steps, num_envs, 2), dtype=torch.float32, device=device)
+        self.returns = torch.zeros((n_steps, num_envs, 2), dtype=torch.float32, device=device)
+        self.step = 0
+
+    def add(self, states, actions, log_probs, rewards, values, dones):
+        if self.step >= self.n_steps: return
+        self.states[self.step] = states
+        self.actions[self.step] = actions
+        self.log_probs[self.step] = log_probs
+        self.rewards[self.step] = rewards
+        self.values[self.step] = values
+        self.dones[self.step] = dones
+        self.step += 1
+
+    def compute_returns_and_advantages(self, last_values, dones):
+        last_gae_lam = torch.zeros((self.num_envs, 2), device=self.device)
+        dones_expanded = dones.unsqueeze(-1).expand(-1, 2)
+        
+        for t in reversed(range(self.n_steps)):
+            if t == self.n_steps - 1:
+                next_non_terminal = 1.0 - dones_expanded
+                next_values = last_values
+            else:
+                next_done = self.dones[t + 1].unsqueeze(-1).expand(-1, 2)
+                next_non_terminal = 1.0 - next_done
+                next_values = self.values[t + 1]
+            
+            delta = self.rewards[t] + GAMMA * next_values * next_non_terminal - self.values[t]
+            last_gae_lam = delta + GAMMA * GAE_LAMBDA * next_non_terminal * last_gae_lam
+            self.advantages[t] = last_gae_lam
+            
+        self.returns = self.advantages + self.values
+
+    def get_batches(self):
+        # Flatten time and env dimensions
+        total_samples = self.n_steps * self.num_envs
+        states = self.states.view(total_samples, -1)
+        actions = self.actions.view(total_samples, -1)
+        log_probs = self.log_probs.view(total_samples, -1)
+        advantages = self.advantages.view(total_samples, -1)
+        returns = self.returns.view(total_samples, -1)
+        
+        indices = torch.randperm(total_samples, device=self.device)
+        
+        for start in range(0, total_samples, BATCH_SIZE):
+            end = start + BATCH_SIZE
+            batch_indices = indices[start:end]
+            yield (
+                states[batch_indices],
+                actions[batch_indices],
+                log_probs[batch_indices],
+                advantages[batch_indices],
+                returns[batch_indices],
+            )
+            
+    def reset(self):
+        self.step = 0
+
+class ActorCritic(nn.Module):
+    def __init__(self, state_dim):
+        super(ActorCritic, self).__init__()
+        
+        self.critic = nn.Sequential(
+            nn.Linear(state_dim, HIDDEN_SIZE),
+            nn.Tanh(),
+            nn.Linear(HIDDEN_SIZE, HIDDEN_SIZE),
+            nn.Tanh(),
+            nn.Linear(HIDDEN_SIZE, HIDDEN_SIZE),
+            nn.Tanh(),
+            nn.Linear(HIDDEN_SIZE, 2),
+        )
+        
+        self.actor = nn.Sequential(
+            nn.Linear(state_dim, HIDDEN_SIZE),
+            nn.Tanh(),
+            nn.Linear(HIDDEN_SIZE, HIDDEN_SIZE),
+            nn.Tanh(),
+            nn.Linear(HIDDEN_SIZE, HIDDEN_SIZE),
+            nn.Tanh(),
+        )
+
+        self.aim_head = nn.Linear(HIDDEN_SIZE, AIM_ACTIONS)
+        self.move_forward_back_head = nn.Linear(HIDDEN_SIZE, 3)
+        self.move_left_right_head = nn.Linear(HIDDEN_SIZE, 3)
+
+    def get_value(self, state):
+        return self.critic(state)
+
+    def get_action_and_value(self, state, action=None):
+        hidden = self.actor(state)
+        value = self.critic(state)
+        
+        aim_logits = self.aim_head(hidden)
+        aim_dist = Categorical(logits=aim_logits)
+
+        move1_logits = self.move_forward_back_head(hidden)
+        move1_dist = Categorical(logits=move1_logits)
+
+        move2_logits = self.move_left_right_head(hidden)
+        move2_dist = Categorical(logits=move2_logits)
+
+        if action is None:
+            a_aim = aim_dist.sample()
+            a_move1 = move1_dist.sample()
+            a_move2 = move2_dist.sample()
+            action = torch.stack([a_aim, a_move1, a_move2], dim=-1)
+
+        log_prob_aim = aim_dist.log_prob(action[..., 0])
+        log_prob_move = move1_dist.log_prob(action[..., 1]) + move2_dist.log_prob(action[..., 2])
+        log_probs = torch.stack([log_prob_aim, log_prob_move], dim=-1)
+        
+        entropy = aim_dist.entropy() + move1_dist.entropy() + move2_dist.entropy()
+
+        return action, log_probs, entropy.mean(), value
+
+class PPOAgent:
+    def __init__(self, state_dim, device):
+        self.device = device
+        self.policy = ActorCritic(state_dim).to(device)
+        self.optimizer = torch.optim.Adam(self.policy.parameters(), lr=LEARNING_RATE, eps=1e-5)
+
+    def select_actions(self, states):
+        # States are already tensors on DEVICE
+        with torch.no_grad():
+            actions, log_probs, _, values = self.policy.get_action_and_value(states)
+        return actions, log_probs, values
+
+    def update(self, buffer):
+        total_p_loss = 0
+        total_v_loss = 0
+        total_ent = 0
+        batches = 0
+        
+        for _ in range(PPO_EPOCHS):
+            for state, action, old_log_prob, advantage, returns in buffer.get_batches():
+                _, new_log_prob, entropy, new_value = self.policy.get_action_and_value(state, action)
+                
+                log_ratio = new_log_prob - old_log_prob
+                ratio = torch.exp(log_ratio)
+
+                advantage_norm = (advantage - advantage.mean(dim=0)) / (advantage.std(dim=0) + 1e-8)
+                
+                surr1 = ratio * advantage_norm
+                surr2 = torch.clamp(ratio, 1.0 - CLIP_EPSILON, 1.0 + CLIP_EPSILON) * advantage_norm
+                
+                policy_loss = -torch.min(surr1, surr2).mean()
+                value_loss = 0.5 * ((new_value - returns) ** 2).mean()
+                entropy_loss = -entropy * ENTROPY_COEF
+                
+                loss = policy_loss + value_loss * VALUE_COEF + entropy_loss
+
+                self.optimizer.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(self.policy.parameters(), MAX_GRAD_NORM)
+                self.optimizer.step()
+                
+                total_p_loss += policy_loss.item()
+                total_v_loss += value_loss.item()
+                total_ent += entropy.item()
+                batches += 1
+        
+        return total_p_loss/batches, total_v_loss/batches, total_ent/batches
+
+class LeagueManager:
+    def __init__(self, agent, device):
+        self.agent = agent
+        self.device = device
+        self.history_files = []
+        if not os.path.exists(LEAGUE_DIR):
+            os.makedirs(LEAGUE_DIR)
+        
+        self.history_files = sorted(glob.glob(os.path.join(LEAGUE_DIR, "model_*.pth")))
+        print(f"League initialized. Found {len(self.history_files)} historical models.")
+
+    def save_checkpoint(self, step):
+        filename = os.path.join(LEAGUE_DIR, f"model_{step:09d}.pth")
+        torch.save(self.agent.policy.state_dict(), filename)
+        self.history_files.append(filename)
+        self.history_files.sort()
+
+    def get_opponent_weights(self):
+        if len(self.history_files) < LEAGUE_MIN_SIZE or random.random() < 0.25:
+            return copy.deepcopy(self.agent.policy.state_dict())
+        else:
+            path = random.choice(self.history_files)
+            try:
+                return torch.load(path, map_location=self.device)
+            except:
+                return copy.deepcopy(self.agent.policy.state_dict())
+
+def main():
+    writer = SummaryWriter()
+    
+    # Initialize Vectorized Environment
+    print("Initializing Vectorized Environment with Movement Energy Tax...")
+    env = VectorizedGameEnv(NUM_ENVS, DEVICE)
+    state_dim = env.base_state_dim * HISTORY_FRAMES
+    
+    agent = PPOAgent(state_dim, DEVICE)
+    league = LeagueManager(agent, DEVICE)
+    
+    opponent_pool = [PPOAgent(state_dim, DEVICE) for _ in range(OPPONENT_SLOTS)]
+    opponent_types = ["Self"] * OPPONENT_SLOTS
+    
+    try:
+        if os.path.exists("ppo_model.pth"):
+            agent.policy.load_state_dict(torch.load("ppo_model.pth", map_location=DEVICE))
+            print("Loaded existing model from ppo_model.pth")
+    except Exception as e:
+        print(f"Starting from scratch (Load failed: {e})")
+    
+    buffer = RolloutBuffer(N_STEPS, state_dim, NUM_ENVS, DEVICE)
+    
+    # Initial Obs
+    # Vectorized environment keeps its own history buffers, no need to manually stack delay frames here
+    obs1_flat = env.p1_obs_history.view(NUM_ENVS, -1)
+    obs2_flat = env.p2_obs_history.view(NUM_ENVS, -1)
+    
+    obs1_tensor = obs1_flat
+    obs2_tensor = obs2_flat
+    
+    print(f"--- Starting Optimized Training (Envs: {NUM_ENVS}, Device: {DEVICE}) ---")
+    
+    global_step = 0
+    update_idx = 0
+    start_time = time.time()
+    
+    while True:
+        update_idx += 1
+        
+        # --- League Opponent Update ---
+        opponent_pool[0].policy.load_state_dict(agent.policy.state_dict())
+        opponent_pool[0].policy.eval()
+        opponent_types[0] = "Current Self"
+
+        for i in range(1, OPPONENT_SLOTS):
+            w = league.get_opponent_weights()
+            opponent_pool[i].policy.load_state_dict(w)
+            opponent_pool[i].policy.eval()
+            opponent_types[i] = "Historical"
+            
+        if update_idx % 5 == 0:
+            print(f"Update {update_idx} Opponents: {opponent_types}")
+
+        # --- Rollout Phase ---
+        for step in range(N_STEPS):
+            global_step += 1
+            
+            # 1. Agent Actions (P1)
+            actions1, log_probs1, values1 = agent.select_actions(obs1_tensor)
+            
+            # 2. Opponent Actions (P2)
+            # We split the obs2 batch into chunks for different opponents
+            actions2_list = []
+            
+            # This part is slightly slower than pure batch because of the loop/split
+            # But essential for league training logic
+            # Optimization: Pre-slice tensor views to avoid copy overhead if possible
+            for slot_i in range(OPPONENT_SLOTS):
+                start = slot_i * ENVS_PER_SLOT
+                end = start + ENVS_PER_SLOT
+                # Slicing tensor is cheap (view)
+                obs_batch = obs2_tensor[start:end]
+                # We assume select_actions returns tensors
+                act_batch, _, _ = opponent_pool[slot_i].select_actions(obs_batch)
+                actions2_list.append(act_batch)
+            
+            actions2 = torch.cat(actions2_list, dim=0)
+            
+            # 3. Environment Step (Full GPU)
+            (next_obs1, next_obs2), (rewards1, rewards2), dones = env.step(actions1, actions2)
+            
+            # 4. Store in Buffer
+            # Buffer expects tensors, which we now have natively
+            buffer.add(obs1_tensor, actions1, log_probs1, rewards1, values1, dones.float())
+            
+            obs1_tensor = next_obs1
+            obs2_tensor = next_obs2
+        
+        # --- Update Phase ---
+        # Get next values for bootstrapping
+        with torch.no_grad():
+            _, _, _, next_values = agent.policy.get_action_and_value(obs1_tensor)
+            
+        buffer.compute_returns_and_advantages(next_values, dones.float())
+        
+        # Calculate stats on GPU before reset
+        mean_rewards = buffer.rewards.mean(dim=(0, 1))
+        avg_aim = mean_rewards[0].item()
+        avg_dodge = mean_rewards[1].item()
+        avg_total = avg_aim + avg_dodge
+        
+        # Optimization check: Accuracy requires tracking shots. 
+        # We can pull stats from env for the whole epoch
+        total_shots = env.p1_shots_fired.sum().item()
+        total_hits = env.p1_shots_hit.sum().item()
+        avg_accuracy = total_hits / total_shots if total_shots > 0 else 0
+        
+        # PPO Update
+        policy_loss, value_loss, entropy = agent.update(buffer)
+        buffer.reset()
+        
+        # Logging
+        if update_idx % LEAGUE_SAVE_INTERVAL == 0:
+            league.save_checkpoint(update_idx)
+            print(f">>> League Updated: Saved model_{update_idx}.pth")
+        
+        writer.add_scalar("Loss/Policy_Loss", policy_loss, update_idx)
+        writer.add_scalar("Loss/Value_Loss", value_loss, update_idx)
+        writer.add_scalar("Metrics/Reward_Total", avg_total, update_idx)
+        writer.add_scalar("Metrics/Reward_Aim", avg_aim, update_idx)
+        writer.add_scalar("Metrics/Reward_Dodge", avg_dodge, update_idx)
+        writer.add_scalar("Metrics/Average_Accuracy", avg_accuracy, update_idx)
+        
+        # Reset stats counters every update to get fresh accuracy per epoch
+        env.p1_shots_fired.fill_(0)
+        env.p1_shots_hit.fill_(0)
+        
+        sps = int((N_STEPS * NUM_ENVS) / (time.time() - start_time))
+        print(f"Upd {update_idx} | R: {avg_total:.2f} [A:{avg_aim:.2f} D:{avg_dodge:.2f}] | Acc: {avg_accuracy:.1%} | Ent: {entropy:.3f} | SPS: {sps}")
+        start_time = time.time()
+        
+        torch.save(agent.policy.state_dict(), "ppo_model.pth")
+
+if __name__ == "__main__":
+    main()
